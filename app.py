@@ -1,15 +1,17 @@
 import os
 import re
 import html
-import sqlite3
+import time
 from datetime import datetime
 
 import numpy as np
-import pandas as pd
 import streamlit as st
 from pypdf import PdfReader
 from docx import Document
 from sentence_transformers import SentenceTransformer
+
+from database import simpan_riwayat, baca_riwayat, hapus_riwayat
+from gaya import CSS
 
 # ---------------- Kunci API dari file .env (tidak ikut ke git) ----------------
 def muat_env(path=".env"):
@@ -26,7 +28,6 @@ def muat_env(path=".env"):
 muat_env()
 
 # ---------------- Konfigurasi ----------------
-DB_PATH = "riwayat.db"
 EMBED_MODEL = "paraphrase-multilingual-MiniLM-L12-v2"
 CHUNK_WORDS = 200
 OVERLAP = 40
@@ -35,6 +36,9 @@ MIN_SCORE = 0.15  # di bawah ini dianggap "tidak ditemukan"
 # Nama model Groq bisa berubah; ganti lewat variabel lingkungan GROQ_MODEL
 LLM_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b")
 TIDAK_DITEMUKAN = "Tidak ditemukan di dokumen."
+MAKS_MB = 10       # batas ukuran file
+MAKS_KARAKTER = 500  # batas panjang pertanyaan
+LOG_WAKTU = "log_waktu.csv"
 OCR_MIN_WORDS = 25  # halaman PDF dengan teks lebih sedikit dari ini dianggap gambar -> di-OCR
 OCR_SCALE = 2.0     # resolusi render halaman untuk OCR (lebih besar = lebih akurat, lebih lambat)
 
@@ -47,198 +51,7 @@ SARAN_PERTANYAAN = [
 st.set_page_config(page_title="Tanya Dokumen", page_icon="💬", layout="wide")
 
 # ---------------- Tampilan (CSS) ----------------
-CSS = """
-<style>
-@import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap');
-
-:root {
-    --bg: #0B0D12;
-    --side: #0E1016;
-    --card: #12151C;
-    --card-2: #171B24;
-    --line: #232834;
-    --ink: #E8EAF0;
-    --muted: #8A91A5;
-    --accent: #2DD4BF;
-    --accent-ink: #04211D;
-    --accent-soft: rgba(45, 212, 191, .12);
-    --warn: #FBBF24;
-    --warn-soft: rgba(251, 191, 36, .12);
-}
-
-html, body, [class*="css"], .stApp, button, input, textarea {
-    font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
-}
-.stApp { background: var(--bg); color: var(--ink); }
-.stApp p, .stApp li, .stApp label, .stApp span, .stApp h1, .stApp h2, .stApp h3, .stApp h4,
-.stApp div[data-testid="stMarkdownContainer"] { color: var(--ink); }
-.stApp [data-testid="stCaptionContainer"], .stApp small { color: var(--muted); }
-#MainMenu, footer { visibility: hidden; }
-header[data-testid="stHeader"] { background: transparent; }
-[data-testid="stBottom"], [data-testid="stBottom"] > div { background: var(--bg); }
-.block-container { padding-top: 2.2rem; padding-bottom: 7rem; max-width: 880px; }
-
-/* Sidebar */
-section[data-testid="stSidebar"] { background: var(--side); border-right: 1px solid var(--line); }
-section[data-testid="stSidebar"] > div:first-child { padding-top: 1.2rem; }
-.brand { padding: 0 6px; margin-bottom: 26px; }
-.brand-name { font-weight: 700; font-size: 1.2rem; letter-spacing: -.02em; color: var(--ink); }
-.brand-name i { font-style: normal; color: var(--accent); }
-.brand-sub { font-size: .78rem; color: var(--muted) !important; margin-top: 3px; }
-.side-label { padding: 0 6px; margin: 0 0 8px 0; font-size: .74rem; font-weight: 600; color: var(--muted) !important; }
-
-/* Menu navigasi: radio disulap jadi daftar menu */
-section[data-testid="stSidebar"] [data-testid="stRadio"] [role="radiogroup"] { gap: 4px; }
-section[data-testid="stSidebar"] [data-testid="stRadio"] label {
-    width: 100%; padding: 10px 12px; border-radius: 10px; cursor: pointer;
-    border: 1px solid transparent; transition: background .15s;
-}
-section[data-testid="stSidebar"] [data-testid="stRadio"] label > div:first-child { display: none; }
-section[data-testid="stSidebar"] [data-testid="stRadio"] label p { color: var(--muted); font-weight: 500; font-size: .95rem; }
-section[data-testid="stSidebar"] [data-testid="stRadio"] label:hover { background: var(--card-2); }
-section[data-testid="stSidebar"] [data-testid="stRadio"] label:hover p { color: var(--ink); }
-section[data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) {
-    background: var(--accent-soft); border-color: rgba(45, 212, 191, .25);
-}
-section[data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) p { color: var(--accent); font-weight: 600; }
-
-/* Daftar dokumen & status di sidebar */
-.side-doc {
-    display: flex; align-items: center; gap: 8px; padding: 7px 8px; border-radius: 8px;
-    font-size: .84rem; color: var(--ink);
-}
-.side-doc .ext { font-size: .64rem; font-weight: 700; color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 2px 5px; }
-.side-doc .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink) !important; }
-.side-empty { padding: 0 6px; font-size: .84rem; color: var(--muted) !important; }
-.status {
-    margin: 22px 6px 0 6px; padding: 12px; border: 1px solid var(--line); border-radius: 10px;
-    background: var(--card); font-size: .8rem;
-}
-.status .row { display: flex; align-items: center; gap: 8px; font-weight: 600; color: var(--ink); }
-.status .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-.status .dot.ok { background: var(--accent); }
-.status .dot.warn { background: var(--warn); }
-.status .sub { margin-top: 4px; color: var(--muted) !important; word-break: break-all; }
-
-/* Judul halaman */
-.page-title { font-size: 1.6rem; font-weight: 700; letter-spacing: -.02em; margin: 0 0 4px 0; color: var(--ink); }
-.page-desc { color: var(--muted) !important; margin: 0 0 24px 0; font-size: .95rem; }
-
-/* Kondisi kosong di Chat */
-.hero { padding: 54px 0 22px 0; }
-.hero h2 { font-size: 2rem; font-weight: 700; letter-spacing: -.03em; line-height: 1.15; margin: 0 0 10px 0; color: var(--ink); }
-.hero p { color: var(--muted) !important; margin: 0; font-size: 1rem; }
-.hero b { color: var(--ink); font-weight: 600; }
-
-/* Kartu dokumen */
-.doc-card {
-    display: flex; align-items: center; gap: 14px;
-    background: var(--card); border: 1px solid var(--line);
-    border-radius: 12px; padding: 14px 16px; margin-bottom: 10px;
-}
-.doc-ext {
-    min-width: 44px; height: 36px; border-radius: 8px; padding: 0 8px;
-    background: var(--accent-soft); color: var(--accent);
-    display: flex; align-items: center; justify-content: center;
-    font-size: .72rem; font-weight: 700; letter-spacing: .04em;
-}
-.doc-name { font-weight: 600; color: var(--ink); word-break: break-all; }
-.doc-meta { font-size: .8rem; color: var(--muted) !important; }
-.doc-badge { margin-left: auto; font-size: .78rem; font-weight: 600; color: var(--muted) !important; white-space: nowrap; }
-
-/* Pesan chat: jawaban polos, pertanyaan dalam kotak halus */
-[data-testid="stChatMessage"] {
-    background: transparent; border: none; padding: 10px 0; margin-bottom: 6px;
-}
-[data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
-    background: var(--card); border: 1px solid var(--line);
-    border-radius: 14px; padding: 12px 16px;
-}
-[data-testid="stChatMessage"] p { line-height: 1.7; color: var(--ink); }
-[data-testid="stChatMessageAvatarAssistant"] { background: var(--accent) !important; color: var(--accent-ink) !important; }
-[data-testid="stChatMessageAvatarUser"] { background: var(--card-2) !important; color: var(--ink) !important; }
-
-/* Kolom input */
-[data-testid="stChatInput"] {
-    background: var(--card); border: 1px solid var(--line); border-radius: 16px;
-}
-[data-testid="stChatInput"]:focus-within { border-color: var(--accent); }
-[data-testid="stChatInput"] textarea { color: var(--ink); background: transparent; }
-[data-testid="stChatInput"] textarea::placeholder { color: var(--muted); }
-
-/* Tombol */
-.stButton > button, .stDownloadButton > button {
-    border-radius: 10px; font-weight: 600;
-    background: var(--card); color: var(--ink); border: 1px solid var(--line);
-}
-.stButton > button:hover, .stDownloadButton > button:hover {
-    border-color: var(--accent); color: var(--accent); background: var(--card);
-}
-.stButton > button[kind="primary"] { background: var(--accent); color: var(--accent-ink); border: none; }
-.stButton > button[kind="primary"]:hover { color: var(--accent-ink); background: var(--accent); filter: brightness(1.08); }
-.stButton > button p { color: inherit; }
-.stButton > button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-/* Sumber jawaban */
-.src { background: var(--card-2); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
-.src-head { display: flex; align-items: center; gap: 10px; margin-bottom: 8px; font-size: .84rem; font-weight: 600; color: var(--ink); }
-.src-no { background: var(--accent-soft); color: var(--accent); border-radius: 6px; padding: 1px 8px; font-weight: 700; }
-.src-score { margin-left: auto; color: var(--muted) !important; font-weight: 500; }
-.bar { height: 4px; background: var(--line); border-radius: 99px; overflow: hidden; margin-bottom: 10px; }
-.bar > span { display: block; height: 100%; background: var(--accent); border-radius: 99px; }
-.src p { margin: 0; font-size: .85rem; color: var(--muted) !important; line-height: 1.6; }
-
-/* Expander, metrik, uploader */
-[data-testid="stExpander"] { background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
-[data-testid="stExpander"] summary p { color: var(--ink); font-weight: 600; }
-[data-testid="stMetric"] { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px 18px; }
-[data-testid="stMetricValue"] { color: var(--ink); font-weight: 700; }
-[data-testid="stMetricLabel"] p { color: var(--muted); }
-[data-testid="stFileUploaderDropzone"] { background: var(--card); border: 1.5px dashed #343B4D; border-radius: 14px; }
-[data-testid="stFileUploaderDropzone"] * { color: var(--ink); }
-[data-testid="stFileUploaderDropzone"] small { color: var(--muted); }
-[data-baseweb="select"] > div { background: var(--card); border-color: var(--line); }
-
-@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
-</style>
-"""
 st.markdown(CSS, unsafe_allow_html=True)
-
-
-# ---------------- Database (riwayat) ----------------
-def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute(
-        """CREATE TABLE IF NOT EXISTS riwayat (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            dokumen TEXT, pertanyaan TEXT, jawaban TEXT,
-            sumber TEXT, skor REAL, waktu TEXT)"""
-    )
-    return conn
-
-
-def simpan_riwayat(dokumen, pertanyaan, jawaban, sumber, skor):
-    conn = db()
-    conn.execute(
-        "INSERT INTO riwayat (dokumen, pertanyaan, jawaban, sumber, skor, waktu) VALUES (?,?,?,?,?,?)",
-        (dokumen, pertanyaan, jawaban, sumber, float(skor), datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
-    )
-    conn.commit()
-    conn.close()
-
-
-def baca_riwayat():
-    conn = db()
-    df = pd.read_sql_query("SELECT * FROM riwayat ORDER BY id DESC", conn)
-    conn.close()
-    return df
-
-
-def hapus_riwayat():
-    conn = db()
-    conn.execute("DELETE FROM riwayat")
-    conn.commit()
-    conn.close()
 
 
 # ---------------- Model embedding ----------------
@@ -507,6 +320,15 @@ def jawab_ekstraktif(pertanyaan, hasil):
     return f"{isi}\n\n*{kapital(lokasi(kalimat[pilih[0]][1]))}*"
 
 
+def catat_waktu(durasi):
+    baru = not os.path.exists(LOG_WAKTU)
+    with open(LOG_WAKTU, "a", encoding="utf-8") as f:
+        if baru:
+            f.write("waktu,durasi_detik,mode\n")
+        mode = "llm" if os.getenv("GROQ_API_KEY") else "ekstraktif"
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S},{durasi:.2f},{mode}\n")
+
+
 # ---------------- Komponen tampilan ----------------
 def judul_halaman(judul, deskripsi):
     st.markdown(
@@ -604,6 +426,9 @@ if halaman == "Upload Dokumen":
     )
     if files and st.button("Proses dokumen", type="primary"):
         for f in files:
+            if f.size > MAKS_MB * 1024 * 1024:
+                st.error(f"{f.name}: ukuran melebihi {MAKS_MB} MB.")
+                continue
             with st.spinner(f"Membaca {f.name}..."):
                 try:
                     idx = indeks_dokumen(f)
@@ -632,7 +457,13 @@ elif halaman == "Chat":
         with top1:
             judul_halaman("Chat", "Jawaban diambil dari isi dokumen yang kamu pilih.")
         with top2:
-            nama_doc = st.selectbox("Dokumen", list(st.session_state.docs.keys()))
+            daftar = list(st.session_state.docs.keys())
+            sebelumnya = st.session_state.get("doc_aktif")
+            posisi = daftar.index(sebelumnya) if sebelumnya in daftar else 0
+            nama_doc = st.selectbox("Dokumen", daftar, index=posisi)
+        if st.session_state.get("doc_aktif") != nama_doc:
+            st.session_state.doc_aktif = nama_doc
+            st.session_state.pesan = []  # ganti dokumen = chat baru
 
         for p in st.session_state.pesan:
             with st.chat_message(p["role"]):
@@ -656,10 +487,14 @@ elif halaman == "Chat":
                         st.session_state.pending = saran
                         st.rerun()
 
-        pertanyaan = st.chat_input("Tulis pertanyaan tentang dokumen...")
+        pertanyaan = st.chat_input("Tulis pertanyaan tentang dokumen...", max_chars=MAKS_KARAKTER)
         if not pertanyaan and st.session_state.pending:
             pertanyaan = st.session_state.pending
         st.session_state.pending = None
+
+        if pertanyaan and not pertanyaan.strip():
+            st.warning("Pertanyaan tidak boleh kosong.")
+            pertanyaan = None
 
         if pertanyaan:
             slot.empty()
@@ -668,10 +503,18 @@ elif halaman == "Chat":
                 st.markdown(pertanyaan)
 
             with st.chat_message("assistant"):
-                with st.spinner("Membaca dokumen..."):
-                    teks, hasil, skor = jawab(pertanyaan, st.session_state.docs[nama_doc])
+                mulai = time.perf_counter()
+                try:
+                    with st.spinner("Membaca dokumen..."):
+                        teks, hasil, skor = jawab(pertanyaan, st.session_state.docs[nama_doc])
+                except Exception as e:
+                    st.error(f"Gagal memproses pertanyaan ({type(e).__name__}: {e}).")
+                    st.stop()
+                durasi = time.perf_counter() - mulai
                 st.markdown(teks)
+                st.caption(f"Waktu respons: {durasi:.2f} detik")
                 tampil_sumber(hasil)
+                catat_waktu(durasi)
 
             st.session_state.pesan.append({"role": "assistant", "isi": teks, "sumber": hasil})
             ringkas_sumber = "; ".join(f"{lokasi(c['halaman'])} ({s:.2f})" for c, s in hasil)
